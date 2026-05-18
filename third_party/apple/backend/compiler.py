@@ -249,6 +249,15 @@ class MPSBackend(BaseBackend):
     def make_metallib(self, llvm_mod, metadata, options):
         # Emit LLVM IR text
         llvm_ir = str(llvm_mod)
+        # Strip the LLVM 18+ ``disjoint`` keyword from ``or`` instructions
+        # (and ``nuw`` / ``nsw`` on shl-like ops promoted to ``or disjoint``
+        # by InstCombine). Apple's ``metal-as`` is built on an older LLVM
+        # branch (~17) that rejects the keyword with
+        # ``error: expected type``. The flag is purely a no-overlap hint
+        # used by later passes for constant-folding; dropping it does not
+        # change program semantics.
+        import re as _re
+        llvm_ir = _re.sub(r"(\bor)\s+disjoint\b", r"\1", llvm_ir)
 
         # Extract kernel name (first defined void function = kernel entry)
         for line in llvm_ir.splitlines():
