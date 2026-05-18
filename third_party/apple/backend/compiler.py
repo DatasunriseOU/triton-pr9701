@@ -95,6 +95,102 @@ def _load_metalasm():
 _metalasm_compile = _load_metalasm()
 
 
+def _ensure_air_module_metadata(llvm_ir: str, *, kernel_name: str | None = None) -> str:
+    """Stitch the minimum AIR module metadata onto a raw LLVM IR string.
+
+    Apple's ``metal-as`` is a thin AIR-target assembler. It rejects any
+    module without ``!air.version`` / ``!air.language_version`` with
+    ``Module is missing AIR version number``. The MetalASM in-process
+    bridge (Apple's own glue) sets these for us; the xcrun fallback path
+    receives raw LLVM IR straight from Triton's MPS codegen and needs
+    them appended.
+
+    The values target AIR 2.5 / Metal 3.0 (macOS 13+, Apple M1 baseline).
+    SDK 14.0 matches the active Xcode default and keeps metal-as happy
+    even when invoked outside Xcode build phases.
+
+    This function is conservative: if any field is already present, it is
+    left untouched. The injected metadata is appended (LLVM parser is
+    order-independent for module-level metadata definitions).
+    """
+    import re as _re
+
+    # If the module already declares the version named metadata, trust it.
+    has_version = bool(_re.search(r"^!air\.version\s*=", llvm_ir, _re.M))
+    has_lang    = bool(_re.search(r"^!air\.language_version\s*=", llvm_ir, _re.M))
+    has_flags   = bool(_re.search(r"^!llvm\.module\.flags\s*=", llvm_ir, _re.M))
+    has_target  = bool(_re.search(r"^target triple\s*=", llvm_ir, _re.M))
+    if has_version and has_lang and has_flags:
+        return llvm_ir
+
+    ids = [int(m.group(1)) for m in _re.finditer(r"^!(\d+)\s*=", llvm_ir, _re.M)]
+    next_id = max(ids, default=-1) + 1
+
+    appended_lines: list[str] = []
+
+    def _new_id() -> int:
+        nonlocal next_id
+        i = next_id
+        next_id += 1
+        return i
+
+    new_flag_ids: list[int] = []
+
+    if not has_flags:
+        sdk_id = _new_id()
+        appended_lines.append(
+            f"!{sdk_id} = !{{i32 2, !\"SDK Version\", [2 x i32] [i32 14, i32 0]}}"
+        )
+        wchar_id = _new_id()
+        appended_lines.append(
+            f"!{wchar_id} = !{{i32 1, !\"wchar_size\", i32 4}}"
+        )
+        framep_id = _new_id()
+        appended_lines.append(
+            f"!{framep_id} = !{{i32 7, !\"frame-pointer\", i32 2}}"
+        )
+        maxbuf_id = _new_id()
+        appended_lines.append(
+            f"!{maxbuf_id} = !{{i32 7, !\"air.max_device_buffers\", i32 31}}"
+        )
+        new_flag_ids = [sdk_id, wchar_id, framep_id, maxbuf_id]
+
+    if not has_version:
+        ver_id = _new_id()
+        appended_lines.append(
+            f"!{ver_id} = !{{i32 2, i32 5, i32 0}}"
+        )
+        appended_lines.append(f"!air.version = !{{!{ver_id}}}")
+
+    if not has_lang:
+        lang_id = _new_id()
+        appended_lines.append(
+            f"!{lang_id} = !{{!\"Metal\", i32 3, i32 0, i32 0}}"
+        )
+        appended_lines.append(f"!air.language_version = !{{!{lang_id}}}")
+
+    if new_flag_ids:
+        flag_list = ", ".join(f"!{i}" for i in new_flag_ids)
+        appended_lines.append(f"!llvm.module.flags = !{{{flag_list}}}")
+
+    # Prepend target triple/datalayout when missing — metal-as requires
+    # the AIR triple (air64-apple-macosx) so it can pick the right writer.
+    header_lines: list[str] = []
+    if not has_target:
+        header_lines.append('target triple = "air64-apple-macosx14.0.0"')
+        if not _re.search(r"^target datalayout\s*=", llvm_ir, _re.M):
+            header_lines.append(
+                'target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-'
+                'i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-'
+                'v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-'
+                'v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"'
+            )
+
+    prefix = ("\n".join(header_lines) + "\n") if header_lines else ""
+    suffix = "\n" + "\n".join(appended_lines) + "\n" if appended_lines else ""
+    return prefix + llvm_ir + suffix
+
+
 @dataclass(frozen=True)
 class MPSOptions:
     num_warps: int = 4
@@ -264,6 +360,16 @@ class MPSBackend(BaseBackend):
             if line.startswith('define void @'):
                 metadata["name"] = line[len('define void @'):].split('(')[0]
                 break
+
+        # Inject AIR module metadata when missing. Apple's ``metal-as``
+        # refuses any module without ``!air.version`` / ``!air.language_version``
+        # ("Module is missing AIR version number"). The MetalASM in-process
+        # path adds these via Apple's own bridge; the xcrun fallback gets
+        # raw LLVM IR from Triton's MPS codegen and needs them stitched on
+        # before invoking the assembler.
+        llvm_ir = _ensure_air_module_metadata(
+            llvm_ir, kernel_name=metadata.get("name")
+        )
 
         debug = os.environ.get('TRITON_MPS_DEBUG')
 
