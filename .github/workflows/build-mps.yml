@@ -18,7 +18,7 @@ jobs:
       TRITON_BUILD_WITH_CLANG_LLD: "FALSE"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
